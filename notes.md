@@ -343,3 +343,118 @@ curl -i localhost:8003/health
 1. **Blue (`app1` on `8001`)** serves live users.
 2. **Green (`app2` on `8002`)** is booted alongside Blue and probed via `/health`. Since it returns `200 OK`, traffic can safely switch from `8001` → `8002`, and `app1` can then be retired with **zero downtime**.
 3. When deploying **`app3` on `8003`**, `/health` returns `500 Internal Server Error`—signaling the deployment manager to abort the switch, destroy `app3`, and keep live traffic safely on `app2`.
+
+Because blue and green have no -p ports mapped to your laptop, you cannot run curl localhost:8000 from your Ubuntu terminal. Instead, you spin up a temporary container inside kadavu-net to knock on blue:8000 and green:8000 from the inside:
+
+# Deep-Dive Notes: Nginx Reverse Proxy, Ports, Volume Mounts & Blue-Green Safety
+
+These notes cover everything after the initial networking summary—including every specific doubt, command syntax detail, and real-world pitfall encountered during Exercises B through E.
+
+---
+
+## 1. Complete Architecture & How Channels (Ports) Work
+
+Think of **ports (`1`–`65535`) as numbered communication channels**, and each Docker container as a separate miniature computer with its own private set of 65,535 channels.
+
+```text
+Your Laptop (Ubuntu) — Channel 8080
+       │
+       ▼  [-p 8080:80] (The ONLY outside door into kadavu-net)
+┌─────────────────────────────────────────────────────────────────┐
+│  kadavu-net (Private Docker Network + Built-in DNS Phonebook)   │
+│                                                                 │
+│   ┌──────────────────────┐                                      │
+│   │ kadavu-proxy (Nginx) │  Channel 80 open (listen 80;)        │
+│   └──────────┬───────────┘                                      │
+│              │  proxy_pass http://blue:8000;                    │
+│              ▼                                                  │
+│   ┌──────────────────────┐   ┌──────────────────────┐           │
+│   │   blue (app v1.0)    │   │   green (app v2.0)   │           │
+│   │   Channel 8000 open  │   │   Channel 8000 open  │           │
+│   └──────────────────────┘   └──────────────────────┘           │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+### Step-by-Step Packet Journey
+1. **Your laptop sends data to `localhost:8080`:** Because you used `-p 8080:80`, Docker connects your laptop's channel `8080` directly to channel `80` of the `kadavu-proxy` container.
+2. **Nginx listens on channel `80`:** Inside `kadavu-proxy`, `listen 80;` keeps channel `80` open and waiting for incoming HTTP requests.
+3. **Nginx decodes & forwards to `blue`'s channel `8000`:** Nginx reads `default.conf`, looks up `blue` in `kadavu-net`'s DNS phonebook, and sends the request into `blue`'s channel `8000` (where Uvicorn is listening).
+4. **Why `blue` and `green` don't collide on port `8000`:** Because they are separate containers, each has its own independent channel `8000`.
+5. **Why `blue` and `green` have no `-p` flag:** Only `kadavu-proxy` needs to be reachable from your laptop (`8080`). `blue` and `green` stay locked inside `kadavu-net` so users can only reach them through the Nginx reverse proxy.
+
+---
+
+## 2. Line-by-Line Breakdown of `nginx/default.conf`
+
+```nginx
+server {
+    listen 80;
+
+    location / {
+        proxy_pass http://blue:8000;
+    }
+}
+```
+
+* **`server { ... }`**: Defines a virtual web server block containing all routing rules for incoming connections.
+* **`listen 80;`**: Opens port `80` *inside* the Nginx container to receive traffic mapped from host port `8080`.
+* **`location / { ... }`**: Nginx's prefix-matching rule. Because every URL path starts with `/` (`/`, `/health`, `/docs`), `location /` acts as a catch-all bucket that matches **all** incoming requests and preserves the requested path when forwarding (e.g., `/health` forwards to `http://blue:8000/health`).
+* **`proxy_pass http://blue:8000;`**: Tells Nginx to act as a reverse proxy—forwarding the request to `blue:8000` and returning `blue`'s response back to the client.
+* **Syntax Rules:** Every single-line directive **must** end with a semicolon `;`, and every block uses curly braces `{ }`. Missing a `;` causes `nginx -t` to fail.
+
+---
+
+## 3. Mounting the Config (`-v`) & Common Pitfalls
+
+```bash
+docker run -d --name kadavu-proxy --network kadavu-net \
+  -p 8080:80 \
+  -v $(pwd)/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro \
+  nginx:1.27
+```
+
+### Anatomy of `-v`
+* **Left of `:` (`$(pwd)/nginx/default.conf`)**: The file path on your Ubuntu machine (`$(pwd)` expands to your current working directory).
+* **Middle (`/etc/nginx/conf.d/default.conf`)**: The exact path *inside* the Nginx container where Nginx loads site configs. Mounting your file here **replaces** Nginx's built-in `"Welcome to nginx!"` config.
+* **Right of `:` (`:ro`)**: **Read-only** mode—Nginx inside the container can read your config, but cannot modify or delete it.
+
+### Two Real Pitfalls We Hit (and How to Avoid Them)
+1. **Running `$(pwd)` from the wrong directory (`~/kadavu/nginx` instead of `~/kadavu`):**
+   * Running `-v $(pwd)/nginx/default.conf:...` while already inside `~/kadavu/nginx` makes Docker look for `~/kadavu/nginx/nginx/default.conf`. When that file doesn't exist, Docker creates an empty root-owned directory there and Nginx falls back to serving `"Welcome to nginx!"`.
+   * **Fix:** Always run the `docker run` command from the repo root (`~/kadavu`), and remove any accidental root-owned folder with `sudo rm -rf ...`.
+2. **File extension must be `.conf` (not `.config`):**
+   * Nginx's main configuration only includes `/etc/nginx/conf.d/*.conf`. A file named `default.config` will be ignored completely.
+
+---
+
+## 4. `docker run` Argument Order & Throwaway Containers
+
+### Is there a priority order for `docker run` flags?
+**No.** Flags like `--rm`, `--name`, `--network`, `-d`, `-p`, and `-v` can appear in **any order**, provided they stay in **Zone 1** (before the image name):
+
+```text
+docker run   [1. DOCKER FLAGS — ANY ORDER]   [2. IMAGE NAME]      [3. OVERRIDE COMMAND]
+             --rm --network kadavu-net       python:3.12-slim     python -c "import urllib.request; ..."
+```
+
+### Why We Use a Temporary Python Container (`--rm`)
+Because `blue` and `green` have no `-p` ports mapped to your laptop, your Ubuntu terminal is outside `kadavu-net` and cannot curl `http://green:8000/health` directly.
+* Running `docker run --rm --network kadavu-net python:3.12-slim python -c "..."` temporarily teleports a container *inside* `kadavu-net` to check `green:8000/health` privately, prints the result, and self-destructs (`--rm`).
+* **Syntax Watchouts:**
+  * Only use a trailing `\` when splitting a command onto the **next line** (`\ ` followed by text on the same line escapes the space and causes `exec: " python": executable file not found`).
+  * In `python -c "..."`, separate statements on one line with **semicolons `;`**, not colons `:` (`import urllib.request; print(...)`).
+
+---
+
+## 5. Why You Must Test `green` *Before* Reloading Nginx (Exercise C vs. Exercise E)
+
+1. **Why we don't use Nginx to test a new release:**
+   * Nginx is the live highway serving real users (`localhost:8080`). If you edit `default.conf` to point at `green` and run `nginx -s reload` *before* checking `/health`, live users are immediately routed into the unverified container.
+2. **Why `curl localhost:8080/` still returned `{"version":"3.0"}` on broken `sample-app:3.0`:**
+   * In `sample-app:3.0`, `GET /` still works and returns `{"version": "3.0"}` (`200 OK`), while **`GET /health`** is the broken route returning **`HTTP 500 Internal Server Error`**.
+   * A blind switch without checking `/health` exposes live users to a broken service even though `/` looks fine!
+3. **The Safe Blue-Green Workflow (What Kadavu Automates):**
+   * Start `green` (`sample-app:3.0`) inside `kadavu-net` while Nginx keeps serving `blue` (`1.0`).
+   * Probe `http://green:8000/health` privately from inside `kadavu-net`.
+   * **If `/health` returns `500`:** Never edit `default.conf` and never reload Nginx. Simply remove `green` (`docker rm -f green`). Live users stay on `blue` with zero impact.
+   * **If `/health` returns `200`:** Edit `default.conf` (`blue` → `green`), run `docker exec kadavu-proxy nginx -t` to validate syntax and DNS, run `docker exec kadavu-proxy nginx -s reload` for a zero-downtime switch, and finally stop the idle `blue` container.
