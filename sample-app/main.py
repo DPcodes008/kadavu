@@ -6,3 +6,4 @@ def get_health():
 @app.get("/")
 def get_version():
     return {"version":"3.0"}
+
